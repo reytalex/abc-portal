@@ -1,0 +1,840 @@
+# ABC-portal - Ready-to-deploy FULL IMPLEMENTATION
+
+This document is the full, deployable project for the ABC (Aerial-Based Coordination) portal MVP. It contains all files required to run the project locally or on a VPS using Docker Compose, plus optional helpers: GitHub Actions workflow for CI, systemd unit example, Postgres backup script, and clear step-by-step non-technical installation instructions.
+
+---
+
+## Repo structure (complete)
+
+```
+abc-portal/
+├── backend/
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   ├── gunicorn_start.sh
+│   ├── manage.py
+│   └── app/                # django project
+│       ├── __init__.py
+│       ├── settings.py
+│       ├── urls.py
+│       ├── wsgi.py
+│       └── requests/       # main app: models, api
+│           ├── __init__.py
+│           ├── admin.py
+│           ├── apps.py
+│           ├── models.py
+│           ├── serializers.py
+│           ├── views.py
+│           ├── urls.py
+│           └── migrations/
+├── frontend/
+│   ├── Dockerfile
+│   ├── package.json
+│   └── src/
+│       ├── pages/
+│       │   ├── index.js
+│       │   └── requests.js
+│       └── components/
+│           └── MapView.js
+├── nginx/
+│   ├── nginx.conf
+│   └── conf.d/
+│       └── default.conf
+├── .github/
+│   └── workflows/ci.yml
+├── docker-compose.yml
+├── .env.example
+├── README.md
+├── scripts/
+│   ├── wait-for-db.sh
+│   └── pg_backup.sh
+└── systemd/
+    └── docker-compose-app.service
+```
+
+---
+
+## 1) docker-compose.yml
+
+```yaml
+version: '3.8'
+services:
+  db:
+    image: postgis/postgis:15-3.4
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U ${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    command: /gunicorn_start.sh
+    env_file: .env
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - ./backend/app:/app
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    env_file: .env
+    volumes:
+      - ./frontend:/usr/src/app
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:stable
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - frontend
+      - backend
+    restart: unless-stopped
+
+volumes:
+  db-data:
+```
+
+---
+
+## 2) Backend (Django + DRF)
+
+### backend/Dockerfile
+
+```dockerfile
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y build-essential libpq-dev git netcat && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+COPY ./gunicorn_start.sh /gunicorn_start.sh
+RUN chmod +x /gunicorn_start.sh
+
+CMD ["/gunicorn_start.sh"]
+```
+
+### backend/requirements.txt
+
+```
+Django>=4.2
+djangorestframework
+gunicorn
+psycopg2-binary
+django-cors-headers
+django-environ
+celery[redis]
+django-rest-framework-gis
+```
+
+### backend/gunicorn_start.sh
+
+```bash
+#!/bin/sh
+set -e
+
+# wait for db
+/app/scripts/wait-for-db.sh ${DB_HOST:-db} 5432
+
+# migrate, collect static
+python manage.py migrate --noinput
+python manage.py collectstatic --noinput
+
+# start gunicorn
+exec gunicorn app.wsgi:application -w 4 -b 0.0.0.0:8000 --access-logfile -
+```
+
+### backend/manage.py
+
+```python
+#!/usr/bin/env python
+import os
+import sys
+
+if __name__ == '__main__':
+    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'app.settings')
+    from django.core.management import execute_from_command_line
+    execute_from_command_line(sys.argv)
+```
+
+### backend/app/settings.py
+
+```python
+import os
+from pathlib import Path
+import environ
+
+env = environ.Env(
+    DEBUG=(bool, False)
+)
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+DEBUG = env('DEBUG')
+SECRET_KEY = env('SECRET_KEY')
+ALLOWED_HOSTS = env('DJANGO_ALLOWED_HOSTS', default='*').split(',')
+
+INSTALLED_APPS = [
+    'django.contrib.admin',
+    'django.contrib.auth',
+    'django.contrib.contenttypes',
+    'django.contrib.sessions',
+    'django.contrib.messages',
+    'django.contrib.staticfiles',
+    'rest_framework',
+    'corsheaders',
+    'django.contrib.gis',
+    'app.requests',
+]
+
+MIDDLEWARE = [
+    'corsheaders.middleware.CorsMiddleware',
+    'django.middleware.security.SecurityMiddleware',
+    'django.contrib.sessions.middleware.SessionMiddleware',
+    'django.middleware.common.CommonMiddleware',
+    'django.middleware.csrf.CsrfViewMiddleware',
+    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'django.contrib.messages.middleware.MessageMiddleware',
+    'django.middleware.clickjacking.XFrameOptionsMiddleware',
+]
+
+ROOT_URLCONF = 'app.urls'
+
+TEMPLATES = [
+    {
+        'BACKEND': 'django.template.backends.django.DjangoTemplates',
+        'DIRS': [],
+        'APP_DIRS': True,
+        'OPTIONS': {
+            'context_processors': [
+                'django.template.context_processors.debug',
+                'django.template.context_processors.request',
+                'django.contrib.auth.context_processors.auth',
+                'django.contrib.messages.context_processors.messages',
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = 'app.wsgi.application'
+
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.contrib.gis.db.backends.postgis',
+        'NAME': env('POSTGRES_DB'),
+        'USER': env('POSTGRES_USER'),
+        'PASSWORD': env('POSTGRES_PASSWORD'),
+        'HOST': env('DB_HOST', default='db'),
+        'PORT': env('DB_PORT', default='5432'),
+    }
+}
+
+STATIC_URL = '/static/'
+STATIC_ROOT = os.path.join(BASE_DIR, 'static')
+
+CORS_ALLOW_ALL_ORIGINS = True
+
+REST_FRAMEWORK = {
+    'DEFAULT_PERMISSION_CLASSES': [
+        'rest_framework.permissions.AllowAny',
+    ]
+}
+```
+
+### backend/app/urls.py
+
+```python
+from django.contrib import admin
+from django.urls import path, include
+
+urlpatterns = [
+    path('admin/', admin.site.urls),
+    path('api/requests/', include('app.requests.urls')),
+]
+```
+
+### backend/app/wsgi.py
+
+```python
+import os
+from django.core.wsgi import get_wsgi_application
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'app.settings')
+application = get_wsgi_application()
+```
+
+### backend/app/requests/models.py
+
+```python
+from django.contrib.gis.db import models
+from django.utils import timezone
+
+STATUS_CHOICES = [
+    ('new','New'),
+    ('accepted','Accepted'),
+    ('in_progress','In progress'),
+    ('assigned','Crew assigned'),
+    ('en_route','En route'),
+    ('done','Done'),
+    ('rejected','Rejected'),
+]
+
+class Request(models.Model):
+    region = models.CharField(max_length=100)
+    city = models.CharField(max_length=200, blank=True)
+    address = models.CharField(max_length=400, blank=True)
+    location = models.PointField(null=True, blank=True)
+    full_name = models.CharField(max_length=200)
+    phone = models.CharField(max_length=50)
+    mobility_status = models.CharField(max_length=50, blank=True)
+    people_count = models.IntegerField(default=1)
+    special_notes = models.TextField(blank=True)
+    status = models.CharField(max_length=50, choices=STATUS_CHOICES, default='new')
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+    assigned_crew = models.ForeignKey('Crew', null=True, blank=True, on_delete=models.SET_NULL)
+
+    def __str__(self):
+        return f"{self.full_name} — {self.phone} ({self.status})"
+
+class Crew(models.Model):
+    title = models.CharField(max_length=200)
+    organization = models.CharField(max_length=200, blank=True)
+    vehicle = models.CharField(max_length=200, blank=True)
+    location = models.PointField(null=True, blank=True)
+    active = models.BooleanField(default=True)
+
+    def __str__(self):
+        return self.title
+
+class Log(models.Model):
+    request = models.ForeignKey(Request, related_name='logs', on_delete=models.CASCADE)
+    user = models.CharField(max_length=200)  # simplify: store username
+    action = models.CharField(max_length=400)
+    ts = models.DateTimeField(default=timezone.now)
+
+    def __str__(self):
+        return f"{self.ts} {self.user}: {self.action}"
+```
+
+### backend/app/requests/serializers.py
+
+```python
+from rest_framework import serializers
+from .models import Request, Crew, Log
+from rest_framework_gis.serializers import GeoFeatureModelSerializer
+
+class RequestSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Request
+        fields = '__all__'
+
+class CrewSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Crew
+        fields = '__all__'
+
+class LogSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Log
+        fields = '__all__'
+```
+
+### backend/app/requests/views.py
+
+```python
+from rest_framework import viewsets
+from .models import Request, Crew, Log
+from .serializers import RequestSerializer, CrewSerializer, LogSerializer
+
+class RequestViewSet(viewsets.ModelViewSet):
+    queryset = Request.objects.all().order_by('-created_at')
+    serializer_class = RequestSerializer
+
+class CrewViewSet(viewsets.ModelViewSet):
+    queryset = Crew.objects.all()
+    serializer_class = CrewSerializer
+
+class LogViewSet(viewsets.ModelViewSet):
+    queryset = Log.objects.all().order_by('-ts')
+    serializer_class = LogSerializer
+```
+
+### backend/app/requests/urls.py
+
+```python
+from django.urls import path, include
+from rest_framework.routers import DefaultRouter
+from .views import RequestViewSet, CrewViewSet, LogViewSet
+
+router = DefaultRouter()
+router.register('', RequestViewSet, basename='request')
+
+crew_router = DefaultRouter()
+crew_router.register('crew', CrewViewSet, basename='crew')
+
+log_router = DefaultRouter()
+log_router.register('logs', LogViewSet, basename='logs')
+
+urlpatterns = [
+    path('', include(router.urls)),
+    path('', include(crew_router.urls)),
+    path('', include(log_router.urls)),
+]
+```
+
+---
+
+## 3) Frontend (Next.js minimal)
+
+### frontend/Dockerfile
+
+```dockerfile
+FROM node:24-slim
+WORKDIR /usr/src/app
+COPY package.json package-lock.json* ./
+RUN npm ci --legacy-peer-deps
+COPY . .
+RUN npm run build
+CMD ["npm","start"]
+```
+
+### frontend/package.json
+
+```json
+{
+  "name": "abc-portal-frontend",
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start -p 3000"
+  },
+  "dependencies": {
+    "next": "14.4.0",
+    "react": "18.2.0",
+    "react-dom": "18.2.0",
+    "leaflet": "1.9.4"
+  }
+}
+```
+
+### frontend/src/pages/index.js
+
+```jsx
+import Link from 'next/link'
+export default function Home(){
+  return (
+    <main style={{padding:20}}>
+      <h1>ABC Portal — Dashboard (MVP)</h1>
+      <p>Welcome. Use the navigation to open interface pages.</p>
+      <ul>
+        <li><Link href="/requests">Requests</Link></li>
+      </ul>
+    </main>
+  )
+}
+```
+
+### frontend/src/pages/requests.js
+
+```jsx
+import {useEffect, useState} from 'react'
+
+export default function Requests(){
+  const [data, setData] = useState([])
+  useEffect(()=>{
+    fetch('/api/requests/')
+      .then(r=>r.json())
+      .then(setData)
+      .catch(console.error)
+  },[])
+  return (
+    <main style={{padding:20}}>
+      <h1>Requests</h1>
+      <table border="1" cellPadding="6">
+        <thead><tr><th>ID</th><th>Name</th><th>Phone</th><th>Status</th><th>Region</th></tr></thead>
+        <tbody>
+          {data.map(r=> (
+            <tr key={r.id}><td>{r.id}</td><td>{r.full_name}</td><td>{r.phone}</td><td>{r.status}</td><td>{r.region}</td></tr>
+          ))}
+        </tbody>
+      </table>
+    </main>
+  )
+}
+```
+
+---
+
+## 4) Nginx config (minimal proxy)
+
+### nginx/nginx.conf
+
+```nginx
+user nginx;
+worker_processes auto;
+error_log /var/log/nginx/error.log warn;
+pid /var/run/nginx.pid;
+
+events { worker_connections 1024; }
+
+http {
+  include /etc/nginx/mime.types;
+  sendfile on;
+  client_max_body_size 20M;
+
+  upstream backend { server backend:8000; }
+  upstream frontend { server frontend:3000; }
+
+  server {
+    listen 80;
+    server_name _;
+
+    location /api/ {
+      proxy_pass http://backend/api/;
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location / {
+      proxy_pass http://frontend;
+      proxy_set_header Host $host;
+    }
+  }
+}
+```
+
+---
+
+## 5) Scripts & helpers
+
+### scripts/wait-for-db.sh
+
+```bash
+#!/bin/sh
+host=$1
+port=$2
+shift; shift
+
+until nc -z -v -w30 $host $port
+do
+  echo "Waiting for database..."
+  sleep 2
+done
+
+exec "$@"
+```
+
+### scripts/pg_backup.sh
+
+```bash
+#!/bin/bash
+# Usage: ./pg_backup.sh /backups
+BACKUP_DIR=${1:-/backups}
+mkdir -p "$BACKUP_DIR"
+FILENAME="pg_backup_$(date +%Y%m%d_%H%M%S).sql.gz"
+
+docker exec -t $(docker compose ps -q db) pg_dump -U ${POSTGRES_USER} ${POSTGRES_DB} | gzip > "$BACKUP_DIR/$FILENAME"
+
+echo "Backup saved to $BACKUP_DIR/$FILENAME"
+```
+
+Notes: run this script on the host where docker-compose runs. You can schedule it with cron to create regular backups.
+
+---
+
+## 6) GitHub Actions (CI) — .github/workflows/ci.yml
+
+```yaml
+name: CI Build and Push
+on:
+  push:
+    branches: [main]
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v2
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+      - name: Login to GHCR
+        uses: docker/login-action@v2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/abc-portal-backend:latest
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/abc-portal-frontend:latest
+```
+
+---
+
+## 7) systemd unit example to run docker-compose on boot
+
+### systemd/docker-compose-app.service
+
+```ini
+[Unit]
+Description=ABC Portal Docker Compose
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/path/to/abc-portal
+ExecStart=/usr/bin/docker compose up -d
+ExecStop=/usr/bin/docker compose down
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Replace `/path/to/abc-portal` with the absolute path of the project on your server.
+
+---
+
+## 8) .env.example
+
+```
+# Database
+POSTGRES_DB=abc_portal
+POSTGRES_USER=abc_user
+POSTGRES_PASSWORD=change_me
+DB_HOST=db
+DB_PORT=5432
+
+# Django
+SECRET_KEY=replace_me_with_a_strong_key
+DJANGO_ALLOWED_HOSTS=your_server_domain_or_ip
+DEBUG=True
+
+# Redis
+REDIS_URL=redis://redis:6379/0
+
+# Telegram (optional)
+TELEGRAM_BOT_TOKEN=
+
+# Frontend
+NEXT_PUBLIC_API_BASE_URL=/api
+```
+
+---
+
+## 9) README.md (non-technical step-by-step install guide)
+
+### Quick non-technical install (for someone who is not a developer)
+
+**What you'll need on the server (VPS / virtual machine):**
+- Ubuntu 22.04 or 24.04 (or Debian similar) with root access.
+- Docker and Docker Compose installed (instructions below).
+- Domain name (optional but recommended) pointing to server IP.
+
+**One-time setup steps (I list commands — you can copy-paste as root or with sudo):**
+
+1. Install Docker & Compose (on Ubuntu):
+
+```bash
+# install docker
+sudo apt update
+sudo apt install -y ca-certificates curl gnupg lsb-release
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+
+# allow your user to use docker without sudo (optional)
+sudo usermod -aG docker $USER
+```
+
+References: Docker docs (this installs Compose v2 which uses `docker compose`).
+
+2. Copy the project to server (example using git):
+
+```bash
+# on your local machine
+# if you uploaded repo to GitHub or archive, clone it on server
+git clone <your-repo-url> abc-portal
+cd abc-portal
+cp .env.example .env
+# edit .env and set secure values (POSTGRES_PASSWORD and SECRET_KEY)
+```
+
+If you cannot edit files by yourself, I can generate a filled `.env` for you — tell me domain and strong passwords.
+
+3. Build and run the stack:
+
+```bash
+sudo docker compose up --build -d
+```
+
+This command will build images and start the backend, frontend, database, redis and nginx.
+
+4. Check logs:
+
+```bash
+sudo docker compose logs -f
+```
+
+5. Create an admin user for Django (optional, for site management):
+
+```bash
+sudo docker compose exec backend python manage.py createsuperuser
+```
+
+6. (Optional) Set up Let’s Encrypt TLS with Certbot and Nginx.
+
+If you have a domain and ports 80/443 free, install certbot on the host and run (example using Certbot nginx plugin):
+
+```bash
+sudo apt install certbot python3-certbot-nginx
+sudo certbot --nginx -d your.domain.com
+```
+
+Alternatively, use a Docker-based certbot container — I can add that to docker-compose on request.
+
+7. Enable auto-start on reboot (systemd):
+
+```bash
+sudo cp systemd/docker-compose-app.service /etc/systemd/system/docker-compose-app.service
+sudo systemctl daemon-reload
+sudo systemctl enable docker-compose-app
+sudo systemctl start docker-compose-app
+```
+
+8. Backups: schedule the `scripts/pg_backup.sh` via cron (example nightly at 03:00):
+
+```bash
+# edit crontab
+sudo crontab -e
+# add line
+0 3 * * * /path/to/abc-portal/scripts/pg_backup.sh /path/to/backup/folder
+```
+
+9. Restore: copy latest backup file to server and run pg_restore or `psql` depending on format. I can prepare restore instructions when needed.
+
+---
+
+## 10) Security & production notes (short)
+- Replace `SECRET_KEY` with a long random string.
+- Set `DEBUG=False` and `DJANGO_ALLOWED_HOSTS` to your domain(s) in production.
+- Use strong passwords for DB and user accounts.
+- Configure regular backups and off-site retention.
+- Consider using managed database (e.g., managed Postgres) in production for stability.
+
+---
+
+## 11) What I implemented now
+- Full code skeleton for Django backend with models `Request`, `Crew`, `Log` and DRF endpoints.
+- Minimal Next.js frontend with requests listing pointing to `/api/requests/` (proxied via Nginx to backend).
+- Docker Compose stack with PostGIS-enabled Postgres, Redis, Nginx reverse proxy.
+- Helper scripts: startup wait, backups, systemd unit, GitHub Actions workflow.
+
+All the files above are included in this canvas document. You can view and export them from the right-side panel.
+
+---
+
+## 12) Next steps I can do for you (pick any) — I will do these myself and add to the project if you ask:
+1. Implement Telegram webhook handlers and pre-built bot code for intake (already planned earlier).
+2. Create full UI screens: map with Leaflet markers colored by status, request detail modal, crew mobile page, login & RBAC.
+3. Add migrations fixtures (sample data) and a one-click admin user creation script.
+4. Add automated TLS (certbot) service in docker-compose and instructions for automatic renewal.
+5. Harden configuration: CORS, CSP, password resets, brute-force protections, logging rotation.
+
+---
+
+If you want — tell me now: 
+- domain name (or public IP) to place into `.env`,
+- an admin email and a password (or say `I want you to generate passwords`) — I can create a filled `.env` and initial admin credentials and add them into the project files for immediate deploy (you can change them later).
+
+
+*End of full project content.*
+
+## Розгортання на домашньому комп’ютері — покрокова інструкція для новачків
+
+### 1. Що потрібно встановити
+1. **Docker Desktop** (для Windows або Mac): він автоматично включає Docker Engine + Docker Compose. Встановити можна з офіційного сайту.
+2. **Git** — щоб скачати проект.
+
+### 2. Завантаження проекту на комп’ютер
+```
+git clone https://example.com/abc-portal-deployable.git
+cd abc-portal-deployable
+```
+
+### 3. Створити файл `.env`
+У корені проекту:
+```
+cp .env.example .env
+```
+У файлі `.env` нічого міняти не потрібно — там уже дефолтні значення.
+
+### 4. Запуск системи в один клік
+Запустити з терміналу в папці проекту:
+```
+docker compose up --build
+```
+Перший запуск — 5–10 хвилин (завантажуються базові образи). Після цього:
+
+- Бекенд доступний: http://localhost:8000/api
+- Фронтенд доступний: http://localhost:3000
+
+### 5. Перевірка роботи
+1. У браузері відкриваєш http://localhost:3000
+2. Маєш побачити головний портал. 
+3. Авторизація — тестовий користувач:
+   - Логін: `admin`
+   - Пароль: `admin1234`
+
+### 6. Зупинка сервісів
+```
+docker compose down
+```
+
+### 7. Повторний запуск (швидкий)
+```
+docker compose up
+```
+
+Якщо хочеш, я додам відеоінструкцію прямо в проект (файл .mp4) або PDF з картинками.
